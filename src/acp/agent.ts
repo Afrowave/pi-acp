@@ -20,7 +20,7 @@ import {
   type StopReason
 } from '@agentclientprotocol/sdk'
 import { getAuthMethods } from './auth.js'
-import { SessionManager } from './session.js'
+import { PiAcpSession, SessionManager } from './session.js'
 import { SessionStore } from './session-store.js'
 import { PiRpcProcess } from '../pi-rpc/process.js'
 import { listPiSessions, findPiSessionFile } from './pi-sessions.js'
@@ -77,6 +77,10 @@ function builtinAvailableCommands(): AvailableCommand[] {
     {
       name: 'changelog',
       description: 'Show pi changelog'
+    },
+    {
+      name: 'reload',
+      description: 'Reload prompts, skills, themes, and restart the backing pi session'
     }
   ]
 }
@@ -132,6 +136,110 @@ export class PiAcpAgent implements ACPAgent {
     }
 
     this.store.delete(sessionId)
+  }
+
+  private scheduleAvailableCommandsUpdate(opts: {
+    sessionId: string
+    proc: PiRpcProcess
+    fileCommands: ReturnType<typeof loadSlashCommands>
+    enableSkillCommands: boolean
+  }): void {
+    setTimeout(() => {
+      void this.sendAvailableCommandsUpdate(opts)
+    }, 0)
+  }
+
+  private async sendAvailableCommandsUpdate(opts: {
+    sessionId: string
+    proc: PiRpcProcess
+    fileCommands: ReturnType<typeof loadSlashCommands>
+    enableSkillCommands: boolean
+  }): Promise<void> {
+    const { sessionId, proc, fileCommands, enableSkillCommands } = opts
+
+    try {
+      const pi = (await proc.getCommands()) as any
+      const { commands } = toAvailableCommandsFromPiGetCommands(pi, {
+        enableSkillCommands,
+        includeExtensionCommands: false
+      })
+
+      await this.conn.sessionUpdate({
+        sessionId,
+        update: {
+          sessionUpdate: 'available_commands_update',
+          availableCommands: mergeCommands(commands, builtinAvailableCommands())
+        }
+      })
+      return
+    } catch {
+      // Fall back to file-based prompt templates (legacy behavior).
+    }
+
+    await this.conn.sessionUpdate({
+      sessionId,
+      update: {
+        sessionUpdate: 'available_commands_update',
+        availableCommands: mergeCommands(toAvailableCommands(fileCommands), builtinAvailableCommands())
+      }
+    })
+  }
+
+  private async reloadActiveSession(sessionId: string): Promise<{
+    session: PiAcpSession
+    fileCommands: ReturnType<typeof loadSlashCommands>
+    enableSkillCommands: boolean
+  }> {
+    const current = this.sessions.get(sessionId)
+    const cwd = current.cwd
+
+    let state: any = null
+    try {
+      state = (await current.proc.getState()) as any
+    } catch {
+      state = null
+    }
+
+    const sessionFile =
+      typeof state?.sessionFile === 'string' && state.sessionFile.trim()
+        ? state.sessionFile
+        : (this.store.get(sessionId)?.sessionFile ?? findPiSessionFile(sessionId))
+
+    if (!sessionFile) {
+      throw new Error(`Couldn't determine session file for reload: ${sessionId}`)
+    }
+
+    this.sessions.close(sessionId)
+
+    let proc: PiRpcProcess
+    try {
+      proc = await PiRpcProcess.spawn({
+        cwd,
+        sessionPath: sessionFile,
+        piCommand: process.env.PI_ACP_PI_COMMAND
+      })
+    } catch (e: any) {
+      if (e?.name === 'PiRpcSpawnError') {
+        throw new Error(String(e?.message ?? e))
+      }
+      throw e
+    }
+
+    const fileCommands = loadSlashCommands(cwd)
+    const enableSkillCommands = getEnableSkillCommands(cwd)
+
+    const session = this.sessions.getOrCreate(sessionId, {
+      cwd,
+      mcpServers: current.mcpServers,
+      conn: this.conn,
+      proc,
+      fileCommands
+    })
+
+    this.store.upsert({ sessionId, cwd, sessionFile })
+    ;(this.sessions as any).closeAllExcept?.(session.sessionId)
+
+    return { session: session as any, fileCommands, enableSkillCommands }
   }
 
   async initialize(params: InitializeRequest): Promise<InitializeResponse> {
@@ -291,36 +399,12 @@ export class PiAcpAgent implements ACPAgent {
     // Advertise slash commands (ACP: available_commands_update)
     // Important: some clients (e.g. Zed) will ignore notifications for an unknown sessionId.
     // So we must send this *after* the session/new response has been delivered.
-    setTimeout(() => {
-      void (async () => {
-        try {
-          const pi = (await session.proc.getCommands()) as any
-          const { commands } = toAvailableCommandsFromPiGetCommands(pi, {
-            enableSkillCommands,
-            includeExtensionCommands: false
-          })
-
-          await this.conn.sessionUpdate({
-            sessionId: session.sessionId,
-            update: {
-              sessionUpdate: 'available_commands_update',
-              availableCommands: mergeCommands(commands, builtinAvailableCommands())
-            }
-          })
-          return
-        } catch {
-          // Fall back to file-based prompt templates (legacy behavior).
-        }
-
-        await this.conn.sessionUpdate({
-          sessionId: session.sessionId,
-          update: {
-            sessionUpdate: 'available_commands_update',
-            availableCommands: mergeCommands(toAvailableCommands(fileCommands), builtinAvailableCommands())
-          }
-        })
-      })()
-    }, 0)
+    this.scheduleAvailableCommandsUpdate({
+      sessionId: session.sessionId,
+      proc: session.proc,
+      fileCommands,
+      enableSkillCommands
+    })
 
     return response
   }
@@ -547,6 +631,43 @@ export class PiAcpAgent implements ACPAgent {
             content: { type: 'text', text: `Follow-up mode set to: ${modeRaw}` }
           }
         })
+
+        return { stopReason: 'end_turn' }
+      }
+
+      if (cmd === 'reload') {
+        try {
+          const reloaded = await this.reloadActiveSession(session.sessionId)
+
+          this.scheduleAvailableCommandsUpdate({
+            sessionId: reloaded.session.sessionId,
+            proc: reloaded.session.proc,
+            fileCommands: reloaded.fileCommands,
+            enableSkillCommands: reloaded.enableSkillCommands
+          })
+
+          await this.conn.sessionUpdate({
+            sessionId: reloaded.session.sessionId,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              content: {
+                type: 'text',
+                text: 'Reloaded prompts, skills, themes, and restarted the backing pi session.'
+              }
+            }
+          })
+        } catch (e: any) {
+          await this.conn.sessionUpdate({
+            sessionId: session.sessionId,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              content: {
+                type: 'text',
+                text: `Reload failed: ${String(e?.message ?? e)}`
+              }
+            }
+          })
+        }
 
         return { stopReason: 'end_turn' }
       }
@@ -960,36 +1081,12 @@ export class PiAcpAgent implements ACPAgent {
     }
 
     // Advertise slash commands after the response so the client knows the session exists.
-    setTimeout(() => {
-      void (async () => {
-        try {
-          const pi = (await proc.getCommands()) as any
-          const { commands } = toAvailableCommandsFromPiGetCommands(pi, {
-            enableSkillCommands,
-            includeExtensionCommands: false
-          })
-
-          await this.conn.sessionUpdate({
-            sessionId: session.sessionId,
-            update: {
-              sessionUpdate: 'available_commands_update',
-              availableCommands: mergeCommands(commands, builtinAvailableCommands())
-            }
-          })
-          return
-        } catch {
-          // fall back
-        }
-
-        await this.conn.sessionUpdate({
-          sessionId: session.sessionId,
-          update: {
-            sessionUpdate: 'available_commands_update',
-            availableCommands: mergeCommands(toAvailableCommands(fileCommands), builtinAvailableCommands())
-          }
-        })
-      })()
-    }, 0)
+    this.scheduleAvailableCommandsUpdate({
+      sessionId: session.sessionId,
+      proc,
+      fileCommands,
+      enableSkillCommands
+    })
 
     return response
   }
