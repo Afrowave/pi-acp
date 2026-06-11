@@ -29,7 +29,8 @@ test('PiAcpAgent: newSession advertises /reload as an available command', async 
     await agent.newSession({ cwd: '/tmp/project', mcpServers: [] } as any)
 
     assert.equal(scheduled.length, 2)
-    scheduled[1]()
+    scheduled[0]!()
+    scheduled[1]!()
     await Promise.resolve()
     await Promise.resolve()
 

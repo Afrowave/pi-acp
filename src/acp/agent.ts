@@ -149,6 +149,12 @@ export class PiAcpAgent implements ACPAgent {
     }, 0)
   }
 
+  private scheduleFooterUpdate(session: PiAcpSession): void {
+    setTimeout(() => {
+      void this.sendFooterUpdate(session)
+    }, 0)
+  }
+
   private async sendAvailableCommandsUpdate(opts: {
     sessionId: string
     proc: PiRpcProcess
@@ -183,6 +189,25 @@ export class PiAcpAgent implements ACPAgent {
         availableCommands: mergeCommands(toAvailableCommands(fileCommands), builtinAvailableCommands())
       }
     })
+  }
+
+  private async sendFooterUpdate(session: PiAcpSession): Promise<void> {
+    try {
+      const footerMeta = await buildFooterMeta(session.proc)
+      if (!footerMeta) return
+
+      await this.conn.sessionUpdate({
+        sessionId: session.sessionId,
+        update: {
+          sessionUpdate: 'session_info_update',
+          _meta: {
+            piAcp: footerMeta
+          }
+        }
+      })
+    } catch {
+      // Footer metadata is best-effort. Do not fail the main session flow if it can't be refreshed.
+    }
   }
 
   private async reloadActiveSession(sessionId: string): Promise<{
@@ -405,6 +430,7 @@ export class PiAcpAgent implements ACPAgent {
       fileCommands,
       enableSkillCommands
     })
+    this.scheduleFooterUpdate(session)
 
     return response
   }
@@ -645,6 +671,7 @@ export class PiAcpAgent implements ACPAgent {
             fileCommands: reloaded.fileCommands,
             enableSkillCommands: reloaded.enableSkillCommands
           })
+          this.scheduleFooterUpdate(reloaded.session)
 
           await this.conn.sessionUpdate({
             sessionId: reloaded.session.sessionId,
@@ -895,6 +922,8 @@ export class PiAcpAgent implements ACPAgent {
           }
         })
 
+        this.scheduleFooterUpdate(session)
+
         return { stopReason: 'end_turn' }
       }
     }
@@ -905,6 +934,8 @@ export class PiAcpAgent implements ACPAgent {
     // unless we know this was a cancellation.
     const stopReason: StopReason =
       result === 'error' ? (session.wasCancelRequested() ? 'cancelled' : 'end_turn') : result
+
+    this.scheduleFooterUpdate(session)
 
     return { stopReason }
   }
@@ -1087,6 +1118,7 @@ export class PiAcpAgent implements ACPAgent {
       fileCommands,
       enableSkillCommands
     })
+    this.scheduleFooterUpdate(session)
 
     return response
   }
@@ -1123,6 +1155,7 @@ export class PiAcpAgent implements ACPAgent {
     }
 
     await session.proc.setModel(provider, modelId)
+    this.scheduleFooterUpdate(session)
   }
 
   async setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
@@ -1143,6 +1176,7 @@ export class PiAcpAgent implements ACPAgent {
         currentModeId: mode
       }
     })
+    this.scheduleFooterUpdate(session)
 
     return {}
   }
@@ -1256,6 +1290,86 @@ async function getModelState(
     availableModels,
     currentModelId
   }
+}
+
+async function buildFooterMeta(proc: PiRpcProcess): Promise<{
+  footer: string
+  footerState: {
+    autoCompactEnabled: boolean
+    contextPercent: number | null
+    contextWindow: number
+    cost: number
+    currentModelId: string
+    thinkingLevel: ThinkingLevel
+    usingSubscription: boolean | null
+  }
+} | null> {
+  const [state, stats] = await Promise.all([
+    (async () => {
+      try {
+        return (await proc.getState()) as any
+      } catch {
+        return null
+      }
+    })(),
+    (async () => {
+      try {
+        return (await proc.getSessionStats()) as any
+      } catch {
+        return null
+      }
+    })()
+  ])
+
+  const thinkingLevel = isThinkingLevel(String(state?.thinkingLevel ?? ''))
+    ? (state.thinkingLevel as ThinkingLevel)
+    : 'medium'
+
+  const provider = String(state?.model?.provider ?? '').trim()
+  const modelId = String(state?.model?.id ?? '').trim()
+  const currentModelId = provider && modelId ? `${provider}/${modelId}` : 'no-model'
+
+  const cost = typeof stats?.cost === 'number' && Number.isFinite(stats.cost) ? stats.cost : 0
+  const contextWindow =
+    typeof stats?.contextUsage?.contextWindow === 'number' && Number.isFinite(stats.contextUsage.contextWindow)
+      ? stats.contextUsage.contextWindow
+      : typeof state?.model?.contextWindow === 'number' && Number.isFinite(state.model.contextWindow)
+        ? state.model.contextWindow
+        : 0
+
+  const contextPercent =
+    typeof stats?.contextUsage?.percent === 'number' && Number.isFinite(stats.contextUsage.percent)
+      ? stats.contextUsage.percent
+      : null
+
+  const autoCompactEnabled = state?.autoCompactionEnabled !== false
+  const autoIndicator = autoCompactEnabled ? ' (auto)' : ''
+  const contextDisplay =
+    contextPercent === null
+      ? `?/${formatFooterTokenCount(contextWindow)}${autoIndicator}`
+      : `${contextPercent.toFixed(1)}%/${formatFooterTokenCount(contextWindow)}${autoIndicator}`
+
+  return {
+    footer: `Thinking: ${thinkingLevel} · ${currentModelId} · $${cost.toFixed(3)} · ${contextDisplay}`,
+    footerState: {
+      thinkingLevel,
+      currentModelId,
+      cost,
+      contextPercent,
+      contextWindow,
+      autoCompactEnabled,
+      usingSubscription: null
+    }
+  }
+}
+
+function formatFooterTokenCount(count: number): string {
+  if (!Number.isFinite(count) || count <= 0) return '0'
+  if (count < 1000) return count.toString()
+  if (count < 10000) return `${(count / 1000).toFixed(1)}k`
+  if (count < 1000000) return `${Math.round(count / 1000)}k`
+  if (count < 10000000) return `${(count / 1000000).toFixed(1)}M`
+  return `${Math.round(count / 1000000)}M`
 }
 
 function isSemver(v: string): boolean {
