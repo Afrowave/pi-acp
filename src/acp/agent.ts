@@ -20,7 +20,7 @@ import {
   type StopReason
 } from '@agentclientprotocol/sdk'
 import { getAuthMethods } from './auth.js'
-import { SessionManager } from './session.js'
+import { PiAcpSession, SessionManager } from './session.js'
 import { SessionStore } from './session-store.js'
 import { PiRpcProcess } from '../pi-rpc/process.js'
 import { listPiSessions, findPiSessionFile } from './pi-sessions.js'
@@ -77,6 +77,10 @@ function builtinAvailableCommands(): AvailableCommand[] {
     {
       name: 'changelog',
       description: 'Show pi changelog'
+    },
+    {
+      name: 'reload',
+      description: 'Reload prompts, skills, themes, and restart the backing pi session'
     }
   ]
 }
@@ -132,6 +136,135 @@ export class PiAcpAgent implements ACPAgent {
     }
 
     this.store.delete(sessionId)
+  }
+
+  private scheduleAvailableCommandsUpdate(opts: {
+    sessionId: string
+    proc: PiRpcProcess
+    fileCommands: ReturnType<typeof loadSlashCommands>
+    enableSkillCommands: boolean
+  }): void {
+    setTimeout(() => {
+      void this.sendAvailableCommandsUpdate(opts)
+    }, 0)
+  }
+
+  private scheduleFooterUpdate(session: PiAcpSession): void {
+    setTimeout(() => {
+      void this.sendFooterUpdate(session)
+    }, 0)
+  }
+
+  private async sendAvailableCommandsUpdate(opts: {
+    sessionId: string
+    proc: PiRpcProcess
+    fileCommands: ReturnType<typeof loadSlashCommands>
+    enableSkillCommands: boolean
+  }): Promise<void> {
+    const { sessionId, proc, fileCommands, enableSkillCommands } = opts
+
+    try {
+      const pi = (await proc.getCommands()) as any
+      const { commands } = toAvailableCommandsFromPiGetCommands(pi, {
+        enableSkillCommands,
+        includeExtensionCommands: false
+      })
+
+      await this.conn.sessionUpdate({
+        sessionId,
+        update: {
+          sessionUpdate: 'available_commands_update',
+          availableCommands: mergeCommands(commands, builtinAvailableCommands())
+        }
+      })
+      return
+    } catch {
+      // Fall back to file-based prompt templates (legacy behavior).
+    }
+
+    await this.conn.sessionUpdate({
+      sessionId,
+      update: {
+        sessionUpdate: 'available_commands_update',
+        availableCommands: mergeCommands(toAvailableCommands(fileCommands), builtinAvailableCommands())
+      }
+    })
+  }
+
+  private async sendFooterUpdate(session: PiAcpSession): Promise<void> {
+    try {
+      const footerMeta = await buildFooterMeta(session.proc)
+      if (!footerMeta) return
+
+      await this.conn.sessionUpdate({
+        sessionId: session.sessionId,
+        update: {
+          sessionUpdate: 'session_info_update',
+          _meta: {
+            piAcp: footerMeta
+          }
+        }
+      })
+    } catch {
+      // Footer metadata is best-effort. Do not fail the main session flow if it can't be refreshed.
+    }
+  }
+
+  private async reloadActiveSession(sessionId: string): Promise<{
+    session: PiAcpSession
+    fileCommands: ReturnType<typeof loadSlashCommands>
+    enableSkillCommands: boolean
+  }> {
+    const current = this.sessions.get(sessionId)
+    const cwd = current.cwd
+
+    let state: any = null
+    try {
+      state = (await current.proc.getState()) as any
+    } catch {
+      state = null
+    }
+
+    const sessionFile =
+      typeof state?.sessionFile === 'string' && state.sessionFile.trim()
+        ? state.sessionFile
+        : (this.store.get(sessionId)?.sessionFile ?? findPiSessionFile(sessionId))
+
+    if (!sessionFile) {
+      throw new Error(`Couldn't determine session file for reload: ${sessionId}`)
+    }
+
+    this.sessions.close(sessionId)
+
+    let proc: PiRpcProcess
+    try {
+      proc = await PiRpcProcess.spawn({
+        cwd,
+        sessionPath: sessionFile,
+        piCommand: process.env.PI_ACP_PI_COMMAND
+      })
+    } catch (e: any) {
+      if (e?.name === 'PiRpcSpawnError') {
+        throw new Error(String(e?.message ?? e))
+      }
+      throw e
+    }
+
+    const fileCommands = loadSlashCommands(cwd)
+    const enableSkillCommands = getEnableSkillCommands(cwd)
+
+    const session = this.sessions.getOrCreate(sessionId, {
+      cwd,
+      mcpServers: current.mcpServers,
+      conn: this.conn,
+      proc,
+      fileCommands
+    })
+
+    this.store.upsert({ sessionId, cwd, sessionFile })
+    ;(this.sessions as any).closeAllExcept?.(session.sessionId)
+
+    return { session: session as any, fileCommands, enableSkillCommands }
   }
 
   async initialize(params: InitializeRequest): Promise<InitializeResponse> {
@@ -291,36 +424,13 @@ export class PiAcpAgent implements ACPAgent {
     // Advertise slash commands (ACP: available_commands_update)
     // Important: some clients (e.g. Zed) will ignore notifications for an unknown sessionId.
     // So we must send this *after* the session/new response has been delivered.
-    setTimeout(() => {
-      void (async () => {
-        try {
-          const pi = (await session.proc.getCommands()) as any
-          const { commands } = toAvailableCommandsFromPiGetCommands(pi, {
-            enableSkillCommands,
-            includeExtensionCommands: false
-          })
-
-          await this.conn.sessionUpdate({
-            sessionId: session.sessionId,
-            update: {
-              sessionUpdate: 'available_commands_update',
-              availableCommands: mergeCommands(commands, builtinAvailableCommands())
-            }
-          })
-          return
-        } catch {
-          // Fall back to file-based prompt templates (legacy behavior).
-        }
-
-        await this.conn.sessionUpdate({
-          sessionId: session.sessionId,
-          update: {
-            sessionUpdate: 'available_commands_update',
-            availableCommands: mergeCommands(toAvailableCommands(fileCommands), builtinAvailableCommands())
-          }
-        })
-      })()
-    }, 0)
+    this.scheduleAvailableCommandsUpdate({
+      sessionId: session.sessionId,
+      proc: session.proc,
+      fileCommands,
+      enableSkillCommands
+    })
+    this.scheduleFooterUpdate(session)
 
     return response
   }
@@ -551,6 +661,44 @@ export class PiAcpAgent implements ACPAgent {
         return { stopReason: 'end_turn' }
       }
 
+      if (cmd === 'reload') {
+        try {
+          const reloaded = await this.reloadActiveSession(session.sessionId)
+
+          this.scheduleAvailableCommandsUpdate({
+            sessionId: reloaded.session.sessionId,
+            proc: reloaded.session.proc,
+            fileCommands: reloaded.fileCommands,
+            enableSkillCommands: reloaded.enableSkillCommands
+          })
+          this.scheduleFooterUpdate(reloaded.session)
+
+          await this.conn.sessionUpdate({
+            sessionId: reloaded.session.sessionId,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              content: {
+                type: 'text',
+                text: 'Reloaded prompts, skills, themes, and restarted the backing pi session.'
+              }
+            }
+          })
+        } catch (e: any) {
+          await this.conn.sessionUpdate({
+            sessionId: session.sessionId,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              content: {
+                type: 'text',
+                text: `Reload failed: ${String(e?.message ?? e)}`
+              }
+            }
+          })
+        }
+
+        return { stopReason: 'end_turn' }
+      }
+
       if (cmd === 'changelog') {
         // Read pi's installed CHANGELOG.md. Adapter-side, no model call.
         const findChangelog = (): string | null => {
@@ -774,6 +922,8 @@ export class PiAcpAgent implements ACPAgent {
           }
         })
 
+        this.scheduleFooterUpdate(session)
+
         return { stopReason: 'end_turn' }
       }
     }
@@ -784,6 +934,8 @@ export class PiAcpAgent implements ACPAgent {
     // unless we know this was a cancellation.
     const stopReason: StopReason =
       result === 'error' ? (session.wasCancelRequested() ? 'cancelled' : 'end_turn') : result
+
+    this.scheduleFooterUpdate(session)
 
     return { stopReason }
   }
@@ -960,36 +1112,13 @@ export class PiAcpAgent implements ACPAgent {
     }
 
     // Advertise slash commands after the response so the client knows the session exists.
-    setTimeout(() => {
-      void (async () => {
-        try {
-          const pi = (await proc.getCommands()) as any
-          const { commands } = toAvailableCommandsFromPiGetCommands(pi, {
-            enableSkillCommands,
-            includeExtensionCommands: false
-          })
-
-          await this.conn.sessionUpdate({
-            sessionId: session.sessionId,
-            update: {
-              sessionUpdate: 'available_commands_update',
-              availableCommands: mergeCommands(commands, builtinAvailableCommands())
-            }
-          })
-          return
-        } catch {
-          // fall back
-        }
-
-        await this.conn.sessionUpdate({
-          sessionId: session.sessionId,
-          update: {
-            sessionUpdate: 'available_commands_update',
-            availableCommands: mergeCommands(toAvailableCommands(fileCommands), builtinAvailableCommands())
-          }
-        })
-      })()
-    }, 0)
+    this.scheduleAvailableCommandsUpdate({
+      sessionId: session.sessionId,
+      proc,
+      fileCommands,
+      enableSkillCommands
+    })
+    this.scheduleFooterUpdate(session)
 
     return response
   }
@@ -1026,6 +1155,7 @@ export class PiAcpAgent implements ACPAgent {
     }
 
     await session.proc.setModel(provider, modelId)
+    this.scheduleFooterUpdate(session)
   }
 
   async setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
@@ -1046,6 +1176,7 @@ export class PiAcpAgent implements ACPAgent {
         currentModeId: mode
       }
     })
+    this.scheduleFooterUpdate(session)
 
     return {}
   }
@@ -1159,6 +1290,86 @@ async function getModelState(
     availableModels,
     currentModelId
   }
+}
+
+async function buildFooterMeta(proc: PiRpcProcess): Promise<{
+  footer: string
+  footerState: {
+    autoCompactEnabled: boolean
+    contextPercent: number | null
+    contextWindow: number
+    cost: number
+    currentModelId: string
+    thinkingLevel: ThinkingLevel
+    usingSubscription: boolean | null
+  }
+} | null> {
+  const [state, stats] = await Promise.all([
+    (async () => {
+      try {
+        return (await proc.getState()) as any
+      } catch {
+        return null
+      }
+    })(),
+    (async () => {
+      try {
+        return (await proc.getSessionStats()) as any
+      } catch {
+        return null
+      }
+    })()
+  ])
+
+  const thinkingLevel = isThinkingLevel(String(state?.thinkingLevel ?? ''))
+    ? (state.thinkingLevel as ThinkingLevel)
+    : 'medium'
+
+  const provider = String(state?.model?.provider ?? '').trim()
+  const modelId = String(state?.model?.id ?? '').trim()
+  const currentModelId = provider && modelId ? `${provider}/${modelId}` : 'no-model'
+
+  const cost = typeof stats?.cost === 'number' && Number.isFinite(stats.cost) ? stats.cost : 0
+  const contextWindow =
+    typeof stats?.contextUsage?.contextWindow === 'number' && Number.isFinite(stats.contextUsage.contextWindow)
+      ? stats.contextUsage.contextWindow
+      : typeof state?.model?.contextWindow === 'number' && Number.isFinite(state.model.contextWindow)
+        ? state.model.contextWindow
+        : 0
+
+  const contextPercent =
+    typeof stats?.contextUsage?.percent === 'number' && Number.isFinite(stats.contextUsage.percent)
+      ? stats.contextUsage.percent
+      : null
+
+  const autoCompactEnabled = state?.autoCompactionEnabled !== false
+  const autoIndicator = autoCompactEnabled ? ' (auto)' : ''
+  const contextDisplay =
+    contextPercent === null
+      ? `?/${formatFooterTokenCount(contextWindow)}${autoIndicator}`
+      : `${contextPercent.toFixed(1)}%/${formatFooterTokenCount(contextWindow)}${autoIndicator}`
+
+  return {
+    footer: `Thinking: ${thinkingLevel} · ${currentModelId} · $${cost.toFixed(3)} · ${contextDisplay}`,
+    footerState: {
+      thinkingLevel,
+      currentModelId,
+      cost,
+      contextPercent,
+      contextWindow,
+      autoCompactEnabled,
+      usingSubscription: null
+    }
+  }
+}
+
+function formatFooterTokenCount(count: number): string {
+  if (!Number.isFinite(count) || count <= 0) return '0'
+  if (count < 1000) return count.toString()
+  if (count < 10000) return `${(count / 1000).toFixed(1)}k`
+  if (count < 1000000) return `${Math.round(count / 1000)}k`
+  if (count < 10000000) return `${(count / 1000000).toFixed(1)}M`
+  return `${Math.round(count / 1000000)}M`
 }
 
 function isSemver(v: string): boolean {
